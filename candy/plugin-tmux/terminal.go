@@ -107,6 +107,7 @@ type tmuxChannel struct {
 	pendingExit          *int32
 	exitBarrierRequested bool
 	exitBarrierCommand   string
+	drain                *exitDrain
 	screen               *vt.SafeEmulator
 }
 
@@ -501,7 +502,12 @@ func (c *tmuxChannel) launchEntrypoint() error {
 	for i, arg := range c.profile.Entrypoint {
 		entry[i] = shellquote.ShellQuote(arg)
 	}
-	command := "exec " + strings.Join(entry, " ")
+	tmuxBin, err := exec.LookPath("tmux")
+	if err != nil {
+		return fmt.Errorf("plugin-tmux: locate tmux for the exit drain hold: %w", err)
+	}
+	c.drain = newExitDrain(c.socket)
+	command := c.drain.wrap(tmuxBin, c.socket, strings.Join(entry, " "))
 	fmt.Fprintf(os.Stderr, "plugin-tmux: profile %q launching entrypoint after control attachment on socket %s\n", c.profile.Name, c.socket)
 	if err := runTmux(c.socket, "respawn-pane", "-k", "-t", tmuxPane, command); err != nil {
 		return fmt.Errorf("plugin-tmux: launch entrypoint after control attachment: %w", err)
@@ -680,6 +686,24 @@ func (c *tmuxChannel) handleControlOutput(line string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if c.drain != nil {
+		var seen bool
+		data, seen = c.drain.filter(data)
+		if seen {
+			if err := c.releaseExitDrain(); err != nil {
+				return false, err
+			}
+		}
+	}
+	return c.processOutput(data)
+}
+
+// processOutput forwards one chunk of pane output to the transcript, the
+// screen model and the readiness observers.
+func (c *tmuxChannel) processOutput(data []byte) (bool, error) {
+	if len(data) == 0 {
+		return false, nil
+	}
 	mode := c.profile.Transcript
 	if mode == "" {
 		mode = "both"
@@ -713,6 +737,13 @@ func (c *tmuxChannel) handleControlOutput(line string) (bool, error) {
 }
 
 func (c *tmuxChannel) sendPaneExit(code int32, refresh bool) error {
+	if c.drain != nil {
+		// The pane ended without completing the sentinel (the wrapper was
+		// killed): bytes withheld as a possible sentinel prefix are output.
+		if _, err := c.processOutput(c.drain.flush()); err != nil {
+			return err
+		}
+	}
 	if refresh {
 		snapshot, err := c.captureScreen()
 		if err != nil {
