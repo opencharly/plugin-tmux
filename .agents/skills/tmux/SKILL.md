@@ -79,7 +79,7 @@ These commands never shell out recursively through `charly cmd`/`charly shell` a
 
 ## Terminal agents
 
-Claude Code, Codex, and Gemini candies publish profiles for `agent-runtime:tmux`. The Pi candy publishes both native `agent-runtime:pi` and an ordinary `pi` terminal profile, so Pi can run directly through its SDK harness or inside tmux without a transport-specific branch.
+The Claude Code and Codex candies publish profiles for `agent-runtime:tmux`. The Pi candy publishes both native `agent-runtime:pi` and an ordinary `pi` terminal profile, so Pi can run directly through its SDK harness or inside tmux without a transport-specific branch.
 
 Create a terminal-backed durable session and run it through the same headless API:
 
