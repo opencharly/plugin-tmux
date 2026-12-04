@@ -459,6 +459,10 @@ func (c *tmuxChannel) start(stream sdk.ProviderChannel) (bool, error) {
 		}
 		c.launchPending = true
 	} else {
+		c.drain = newExitDrain(c.socket)
+		if err := c.releaseHeldDrain(); err != nil {
+			return true, err
+		}
 		cols, rows, err := tmuxWindowSize(c.socket)
 		if err != nil {
 			return true, err
