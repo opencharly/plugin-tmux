@@ -35,7 +35,7 @@ See `/charly-automation:tmux` for the full terminal/agent session surface.
   `terminal.go` (the control-mode driver), `schema/tmux.cue`,
   `params/cue_types_gen.go`, `cmd/serve/main.go`.
 - `charly.yml` — the root project manifest (`discover: candy`).
-- `.github/workflows/tag-on-merge.yml` — CalVer tag + `CHANGELOG/` on merge.
+- `.github/workflows/tag-on-merge.yml` — the CalVer tag at every merge commit.
 
 ## Related
 
