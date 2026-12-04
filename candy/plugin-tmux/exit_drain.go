@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"strings"
 
 	"github.com/opencharly/spec/shellquote"
 )
@@ -25,12 +27,26 @@ import (
 // program wrote has reached the plugin. The plugin strips the sentinel from the
 // stream and signals the wait-for channel; only then does the wrapper exit with
 // the program's status, and the pane dies with nothing left queued.
+//
+// The drain belongs to the run, not to the controller that launched it: a
+// detached launch ends as soon as the run is running, so the sentinel usually
+// reaches a later controller (an input, a key, a run or an attach). Every
+// controller of the run therefore owns the drain (the token derives from the
+// socket alone). A sentinel written while no controller is attached is never
+// seen again, so the wrapper also records the hold in the pane's
+// heldDrainOption before it blocks, and a controller that attaches later
+// releases a held pane: by then everything the program wrote is in the pane's
+// history, which the attaching controller reconciles.
 type exitDrain struct {
 	token    string
 	sentinel []byte
 	carry    []byte
 	released bool
 }
+
+// heldDrainOption is the pane option the wrapper sets once its sentinel is out
+// and it blocks at the drain.
+const heldDrainOption = "@charly-drain"
 
 func newExitDrain(socket string) *exitDrain {
 	token := "charly-exit-drain-" + socket
@@ -43,6 +59,7 @@ func newExitDrain(socket string) *exitDrain {
 // signal resets to its default in the child) without ending the hold early.
 func (d *exitDrain) wrap(tmuxBin, socket, entry string) string {
 	script := `trap : INT QUIT; "$@"; s=$?; printf '\033]7777;%s\007' ` + shellquote.ShellQuote(d.token) +
+		`; ` + shellquote.ShellQuote(tmuxBin) + ` -L ` + shellquote.ShellQuote(socket) + ` set-option -p -t "$TMUX_PANE" ` + heldDrainOption + ` held` +
 		`; ` + shellquote.ShellQuote(tmuxBin) + ` -L ` + shellquote.ShellQuote(socket) + ` wait-for ` + shellquote.ShellQuote(d.token) +
 		`; exit "$s"`
 	return "exec sh -c " + shellquote.ShellQuote(script) + " charly-entrypoint " + entry
@@ -88,4 +105,20 @@ func (c *tmuxChannel) releaseExitDrain() error {
 		return fmt.Errorf("plugin-tmux: release exit drain hold: %w", err)
 	}
 	return nil
+}
+
+// releaseHeldDrain releases a pane whose program already exited and whose
+// wrapper is blocked at the drain. Its sentinel went out while no controller
+// was attached, so no controller will ever see it.
+func (c *tmuxChannel) releaseHeldDrain() error {
+	out, err := exec.Command("tmux", "-L", c.socket, "display-message", "-p", "-t", tmuxPane, "#{"+heldDrainOption+"}").Output()
+	if err != nil {
+		return fmt.Errorf("plugin-tmux: read the exit drain hold of socket %s: %w", c.socket, err)
+	}
+	if strings.TrimSpace(string(out)) != "held" {
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "plugin-tmux: socket %s pane is held at the exit drain; releasing it\n", c.socket)
+	c.drain.released = true
+	return runTmux(c.socket, "wait-for", "-S", c.drain.token)
 }

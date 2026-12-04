@@ -73,6 +73,7 @@ These commands never shell out recursively through `charly cmd`/`charly shell` a
 - User content is never interpolated into a shell command.
 - Output sequences are monotonic and ACKed; replay buffers are bounded and fail loudly before unacknowledged evidence can be evicted.
 - Control disconnect detaches when persistence permits. Initial reattachment and sequence recovery use a structured resynchronization snapshot.
+- A run's last output reaches a controller before its pane dies: the entrypoint runs under an exit-drain hold that keeps the pane open until a controller has received every byte. The drain belongs to the run, not to the controller that launched it. Every controller of the run strips and releases it, and a pane held while no controller was attached is released by the next controller to attach. A detached run whose program exits between controllers therefore still reports its exit to `run` or `attach`.
 - Normal zero exit or explicit close verifies server cleanup. Nonzero exit, malformed stream, evidence overflow, or cleanup failure creates an incident and performs no automatic restart.
 - Recovery requires a completed RCA, except an explicit emergency abort that still records the unresolved incident.
 - Semantic readiness is driven by tmux control-output events. `waiting-for-prompt` and `prompt-ready` statuses make the boundary observable; no capture polling, sleeps, backoff, or timed retries — per R3, pace on observable state.
