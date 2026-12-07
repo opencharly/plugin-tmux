@@ -19,7 +19,7 @@ func NewProvider() pb.ProviderServer { return &provider{} }
 
 // NewMeta advertises the two typed streaming capabilities.
 func NewMeta() pb.PluginMetaServer {
-	return sdk.NewMeta("2026.199.1330",
+	return sdk.NewMeta(
 		[]sdk.ProvidedCapability{
 			{Class: "terminal", Word: "tmux"},
 			{Class: "agent-runtime", Word: "tmux"},
