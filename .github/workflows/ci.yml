@@ -1,11 +1,8 @@
-# The Go gates for this plugin's own module (R7: tests that can fail).
+# The Go gate for this plugin's own module.
 #
-# WHY THIS FILE EXISTS. `candy/plugin-tmux/params_repro_test.go` gates the committed
-# `params/cue_types_gen.go` against the canonical generator, but a test that nothing runs
-# is a gate that cannot fail. Measured before this file landed: 120 plugin repos carried
-# `tag-on-merge.yml`, 7 carried a `ci.yml`, and the org-required validator is a thin caller
-# of `pr-validator.yml` (review + check-run gate) — it never runs a repo's `go test`. So
-# this module's reproducibility gate had no venue until this workflow existed.
+# `candy/plugin-tmux/params_repro_test.go` holds the committed `params/cue_types_gen.go`
+# to the canonical generator. The org-required validator reviews a pull request and runs no
+# `go test`, so this workflow is where that test, and the rest of the suite, runs.
 #
 # The gate itself is opencharly/.github's reusable `plugin-go.yml`: gofmt, vet, build and
 # uncached tests, on the org fleet. This file only names the module.
