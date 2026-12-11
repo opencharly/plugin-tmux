@@ -90,6 +90,7 @@ type tmuxChannel struct {
 	controlIn            io.WriteCloser
 	controlOut           io.ReadCloser
 	controlErr           io.ReadCloser
+	controlLines         *bufio.Scanner
 	closed               bool
 	closing              bool
 	hadInput             bool
@@ -460,9 +461,6 @@ func (c *tmuxChannel) start(stream sdk.ProviderChannel) (bool, error) {
 		c.launchPending = true
 	} else {
 		c.drain = newExitDrain(c.socket)
-		if err := c.releaseHeldDrain(); err != nil {
-			return true, err
-		}
 		cols, rows, err := tmuxWindowSize(c.socket)
 		if err != nil {
 			return true, err
@@ -491,10 +489,35 @@ func (c *tmuxChannel) start(stream sdk.ProviderChannel) (bool, error) {
 	c.controlIn = stdin
 	c.controlOut = stdout
 	c.controlErr = stderr
+	c.controlLines = bufio.NewScanner(stdout)
+	c.controlLines.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	if err := c.awaitAttach(); err != nil {
+		return exists, errors.Join(err, stdin.Close(), c.control.Wait())
+	}
 	if _, err := io.WriteString(c.controlIn, "refresh-client -B 'charly-pane:%*:#{pane_dead}:#{pane_dead_status}'\n"); err != nil {
 		return exists, fmt.Errorf("tmux pane lifecycle subscription: %w", err)
 	}
+	// The subscription reports the option's value on attach and every later
+	// change, so a pane held before or after this attach is released.
+	if _, err := io.WriteString(c.controlIn, "refresh-client -B '"+drainSubscription+":%*:#{"+heldDrainOption+"}'\n"); err != nil {
+		return exists, fmt.Errorf("tmux exit drain subscription: %w", err)
+	}
 	return exists, nil
+}
+
+// awaitAttach reads the control client's reply to attach-session. A client
+// receives pane output only once it is attached, so history captured or a
+// program launched after this reply is never missed.
+func (c *tmuxChannel) awaitAttach() error {
+	for c.controlLines.Scan() {
+		switch line := c.controlLines.Text(); {
+		case strings.HasPrefix(line, "%end "):
+			return nil
+		case strings.HasPrefix(line, "%error "):
+			return fmt.Errorf("plugin-tmux: attach the control client to socket %s: %s", c.socket, line)
+		}
+	}
+	return fmt.Errorf("plugin-tmux: control client of socket %s ended before attaching: %w", c.socket, errors.Join(io.ErrUnexpectedEOF, c.controlLines.Err()))
 }
 
 // launchEntrypoint establishes an explicit startup boundary for short-lived
@@ -573,10 +596,8 @@ func (c *tmuxChannel) readControl() (returnErr error) {
 		}
 		returnErr = errors.Join(returnErr, closeErr, waitErr, stderrErr)
 	}()
-	scanner := bufio.NewScanner(c.controlOut)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
+	for c.controlLines.Scan() {
+		line := c.controlLines.Text()
 		if os.Getenv("CHARLY_TMUX_DEBUG") == "1" && !strings.HasPrefix(line, "%output ") && !strings.HasPrefix(line, "%extended-output ") {
 			fmt.Fprintf(os.Stderr, "plugin-tmux: socket %s control: %s\n", c.socket, line)
 		}
@@ -588,7 +609,7 @@ func (c *tmuxChannel) readControl() (returnErr error) {
 			return nil
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	if err := c.controlLines.Err(); err != nil {
 		return normalizeControlClose(err)
 	}
 	return nil
@@ -664,6 +685,11 @@ func (c *tmuxChannel) handleControlLine(line string) (bool, error) {
 			return false, fmt.Errorf("plugin-tmux: request final output drain barrier: %w", err)
 		}
 		return false, nil
+	case strings.HasPrefix(line, "%subscription-changed "+drainSubscription+" "):
+		if c.drain == nil || !strings.HasSuffix(line, " : held") {
+			return false, nil
+		}
+		return false, c.releaseExitDrain()
 	case strings.HasPrefix(line, "%exit"):
 		if c.pendingExit != nil {
 			return true, c.sendPaneExit(*c.pendingExit, true)
@@ -690,16 +716,17 @@ func (c *tmuxChannel) handleControlOutput(line string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if c.drain != nil {
-		var seen bool
-		data, seen = c.drain.filter(data)
-		if seen {
-			if err := c.releaseExitDrain(); err != nil {
-				return false, err
-			}
-		}
+	if c.drain == nil {
+		return c.processOutput(data)
 	}
-	return c.processOutput(data)
+	data, seen := c.drain.filter(data)
+	// Forward before releasing: the release ends the pane, and the controller
+	// may be torn down as soon as it dies.
+	done, err := c.processOutput(data)
+	if err == nil && seen {
+		err = c.releaseExitDrain()
+	}
+	return done, err
 }
 
 // processOutput forwards one chunk of pane output to the transcript, the

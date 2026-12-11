@@ -14,11 +14,10 @@ import (
 	"github.com/opencharly/spec/spec"
 )
 
-// drainFixture starts a run-shaped tmux session whose pane runs program under the exit-drain
-// wrapper, the way launchEntrypoint does, with hooks that announce the hold and the pane's death
-// as tmux wait-for events. Every wait in these tests is such an event, bounded by a context so a
-// regression fails instead of hanging.
-func drainFixture(t *testing.T, socket, program string) (tmux func(...string) string, wait func(string)) {
+// runFixture starts an empty run-shaped tmux session with hooks that announce a set option and
+// the pane's death as tmux wait-for events. Every wait in these tests is such an event, bounded
+// by a context so a regression fails instead of hanging.
+func runFixture(t *testing.T, socket string) (tmux func(...string) string, wait func(string)) {
 	t.Helper()
 	tmuxBin, err := exec.LookPath("tmux")
 	if err != nil {
@@ -44,6 +43,18 @@ func drainFixture(t *testing.T, socket, program string) (tmux func(...string) st
 	tmux("-f", "/dev/null", "set-option", "-g", "remain-on-exit", "on", ";", "new-session", "-d", "-s", "run", "-x", "80", "-y", "24")
 	tmux("set-hook", "-g", "pane-died", "wait-for -S pane-died")
 	tmux("set-hook", "-g", "after-set-option", "wait-for -S option-set")
+	return tmux, wait
+}
+
+// drainFixture runs program in the fixture's pane under the exit-drain wrapper, the way
+// launchEntrypoint does.
+func drainFixture(t *testing.T, socket, program string) (tmux func(...string) string, wait func(string)) {
+	t.Helper()
+	tmux, wait = runFixture(t, socket)
+	tmuxBin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Fatal(err)
+	}
 	d := newExitDrain(socket)
 	tmux("respawn-pane", "-k", "-t", tmuxPane, d.wrap(tmuxBin, socket, "sh -c "+shellquote.ShellQuote(program)))
 	return tmux, wait
@@ -78,12 +89,45 @@ func TestReattachReleasesAPaneHeldAtTheExitDrain(t *testing.T) {
 	if _, err := channel.start(stream); err != nil {
 		t.Fatal(err)
 	}
+	controlDone := make(chan error, 1)
+	go func() { controlDone <- channel.readControl() }()
 	wait("pane-died")
 	if status := tmux("display-message", "-p", "-t", tmuxPane, "#{pane_dead_status}"); status != "5" {
 		t.Fatalf("pane_dead_status = %s, want the program's status 5", status)
 	}
 	cancel()
-	_ = channel.control.Wait()
+	<-controlDone
+}
+
+// The wrapper marks the hold after its sentinel is out, so a controller can attach between the
+// two: it never sees the sentinel and the option is not set yet. It must still release the pane
+// once the hold is marked.
+func TestControllerAttachedBeforeTheHoldIsMarkedReleasesThePane(t *testing.T) {
+	socket := "charly-drain-late-mark-test"
+	tmux, wait := runFixture(t, socket)
+	// The wrapper's tail, stopped between its (already unseen) sentinel and its mark.
+	d := newExitDrain(socket)
+	client := "tmux -L " + socket
+	tmux("respawn-pane", "-k", "-t", tmuxPane, client+" wait-for mark; "+
+		client+" set-option -p -t \"$TMUX_PANE\" "+heldDrainOption+" held; "+
+		client+" wait-for "+d.token+"; exit 6")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	channel, stream := reattachedChannel(ctx, socket)
+	defer channel.screen.Close() //nolint:errcheck
+	if _, err := channel.start(stream); err != nil {
+		t.Fatal(err)
+	}
+	controlDone := make(chan error, 1)
+	go func() { controlDone <- channel.readControl() }()
+	tmux("wait-for", "-S", "mark")
+	wait("pane-died")
+	if status := tmux("display-message", "-p", "-t", tmuxPane, "#{pane_dead_status}"); status != "6" {
+		t.Fatalf("pane_dead_status = %s, want the program's status 6", status)
+	}
+	cancel()
+	<-controlDone
 }
 
 // A program that exits while a reattached controller (an input, a key, a run) is attached sends
@@ -124,5 +168,40 @@ func TestReattachedControllerOwnsTheExitDrain(t *testing.T) {
 	}
 	if bytes.Contains(raw, []byte("7777;charly-exit-drain")) {
 		t.Fatalf("the exit-drain sentinel leaked into the transcript: %q", raw)
+	}
+}
+
+// releaseOrder records, at each transcript frame, whether the release was already written.
+type releaseOrder struct {
+	written         bytes.Buffer
+	stream          *testChannel
+	framesAtRelease int
+}
+
+func (r *releaseOrder) Write(p []byte) (int, error) {
+	r.stream.mu.Lock()
+	r.framesAtRelease = len(r.stream.frames)
+	r.stream.mu.Unlock()
+	return r.written.Write(p)
+}
+
+func (r *releaseOrder) Close() error { return nil }
+
+// The release ends the pane, and the controller may be torn down as soon as it dies, so the
+// output that arrived with the sentinel is forwarded before the release is written.
+func TestSentinelOutputIsForwardedBeforeTheRelease(t *testing.T) {
+	channel, stream := reattachedChannel(context.Background(), "charly-drain-order-test")
+	defer channel.screen.Close() //nolint:errcheck
+	release := &releaseOrder{stream: stream}
+	channel.controlIn = release
+	channel.drain = newExitDrain(channel.socket)
+	if _, err := channel.handleControlOutput("%output %0 LAST\\033]7777;" + channel.drain.token + "\\007"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(release.written.String(), "wait-for -S "+channel.drain.token) {
+		t.Fatalf("no release written: %q", release.written.String())
+	}
+	if release.framesAtRelease != 1 {
+		t.Fatalf("%d transcript frames sent before the release, want 1", release.framesAtRelease)
 	}
 }
