@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"strings"
 
 	"github.com/opencharly/spec/shellquote"
 )
@@ -34,9 +32,9 @@ import (
 // controller of the run therefore owns the drain (the token derives from the
 // socket alone). A sentinel written while no controller is attached is never
 // seen again, so the wrapper also records the hold in the pane's
-// heldDrainOption before it blocks, and a controller that attaches later
-// releases a held pane: by then everything the program wrote is in the pane's
-// history, which the attaching controller reconciles.
+// heldDrainOption before it blocks. Every controller subscribes to that option
+// and releases a held pane: output the controller was not attached for is in
+// the pane's history, which it reconciles.
 type exitDrain struct {
 	token    string
 	sentinel []byte
@@ -47,6 +45,9 @@ type exitDrain struct {
 // heldDrainOption is the pane option the wrapper sets once its sentinel is out
 // and it blocks at the drain.
 const heldDrainOption = "@charly-drain"
+
+// drainSubscription names the control client's subscription to heldDrainOption.
+const drainSubscription = "charly-drain"
 
 func newExitDrain(socket string) *exitDrain {
 	token := "charly-exit-drain-" + socket
@@ -105,20 +106,4 @@ func (c *tmuxChannel) releaseExitDrain() error {
 		return fmt.Errorf("plugin-tmux: release exit drain hold: %w", err)
 	}
 	return nil
-}
-
-// releaseHeldDrain releases a pane whose program already exited and whose
-// wrapper is blocked at the drain. Its sentinel went out while no controller
-// was attached, so no controller will ever see it.
-func (c *tmuxChannel) releaseHeldDrain() error {
-	out, err := exec.Command("tmux", "-L", c.socket, "display-message", "-p", "-t", tmuxPane, "#{"+heldDrainOption+"}").Output()
-	if err != nil {
-		return fmt.Errorf("plugin-tmux: read the exit drain hold of socket %s: %w", c.socket, err)
-	}
-	if strings.TrimSpace(string(out)) != "held" {
-		return nil
-	}
-	fmt.Fprintf(os.Stderr, "plugin-tmux: socket %s pane is held at the exit drain; releasing it\n", c.socket)
-	c.drain.released = true
-	return runTmux(c.socket, "wait-for", "-S", c.drain.token)
 }
